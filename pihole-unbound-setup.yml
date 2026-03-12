@@ -1,0 +1,227 @@
+---
+- name: Prompt for Target Host Information
+  hosts: localhost
+  gather_facts: no
+  vars_prompt:
+    - name: target_host_ip
+      prompt: "Enter the Pi-hole destination host IP address (e.g., 192.168.1.10)"
+      private: no
+    - name: target_ssh_user
+      prompt: "Enter the SSH username for the destination host"
+      default: "pi"
+      private: no
+    - name: target_ssh_password
+      prompt: "Enter the SSH password for the destination host (leave blank if using SSH keys)"
+      default: ""
+      private: yes
+    - name: pihole_ip_address_cidr
+      prompt: "Enter the Pi-hole static IP address with CIDR (e.g., 192.168.1.10/24)"
+      private: no
+    - name: pihole_webpassword
+      prompt: "Enter the desired Pi-hole web admin password (defaults to 'admin')"
+      default: "admin"
+      private: yes
+
+  tasks:
+    - name: Add target host to dynamic inventory
+      add_host:
+        name: "{{ target_host_ip }}"
+        groups: dynamic_pihole_servers
+        ansible_user: "{{ target_ssh_user }}"
+        ansible_password: "{{ target_ssh_password if target_ssh_password != '' else omit }}"
+        pihole_ip_address_cidr: "{{ pihole_ip_address_cidr }}"
+        pihole_webpassword: "{{ pihole_webpassword }}"
+
+- name: Install and Configure Pi-hole with Unbound
+  hosts: dynamic_pihole_servers
+  become: yes
+  gather_facts: no
+
+  pre_tasks:
+    - name: Ensure Python 3 is installed (required by Ansible)
+      raw: test -e /usr/bin/python3 || (apt-get -y update && apt-get install -y python3)
+      changed_when: false
+
+    - name: Gather facts manually
+      setup:
+
+  vars:
+    # --- Configuration Variables ---
+    # Please update these variables to match your environment before running.
+    pihole_interface: "eth0"                  # Replace with your network interface (e.g., eth0, wlan0)
+    unbound_port: 5335
+    
+  tasks:
+    - name: Ensure OS is Debian family (for this playbook)
+      fail:
+        msg: "This playbook is designed for Debian/Ubuntu based systems."
+      when: ansible_facts['os_family'] != "Debian"
+
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Install required dependencies
+      apt:
+        name:
+          - curl
+          - git
+          - wget
+          - cron
+          - unbound
+          - dnsutils
+        state: present
+
+    # ==========================================
+    # Unbound Setup
+    # ==========================================
+    - name: Download latest root.hints for Unbound
+      get_url:
+        url: https://www.internic.net/domain/named.root
+        dest: /var/lib/unbound/root.hints
+        owner: unbound
+        group: unbound
+        mode: '0644'
+
+    - name: Configure Unbound as recursive DNS server for Pi-hole
+      copy:
+        dest: /etc/unbound/unbound.conf.d/pi-hole.conf
+        content: |
+          server:
+              # If no logfile is specified, syslog is used
+              verbosity: 0
+              
+              interface: 127.0.0.1
+              port: {{ unbound_port }}
+              do-ip4: yes
+              do-udp: yes
+              do-tcp: yes
+              
+              # IPv6 disabled by default, set to 'yes' if you have IPv6
+              do-ip6: no
+              prefer-ip6: no
+              
+              root-hints: "/var/lib/unbound/root.hints"
+              
+              # Trust glue only if it is within the server's authority
+              harden-glue: yes
+              # Require DNSSEC data for trust-anchored zones
+              harden-dnssec-stripped: yes
+              use-caps-for-id: no
+              edns-buffer-size: 1232
+              prefetch: yes
+              num-threads: 1
+              so-rcvbuf: 1m
+              
+              # Ensure privacy of local IP ranges
+              private-address: 192.168.0.0/16
+              private-address: 169.254.0.0/16
+              private-address: 172.16.0.0/12
+              private-address: 10.0.0.0/8
+              private-address: fd00::/8
+              private-address: fe80::/10
+        owner: root
+        group: root
+        mode: '0644'
+      notify: Restart Unbound
+
+    - name: Setup cron job to automatically update root.hints monthly
+      cron:
+        name: "Update Unbound root.hints"
+        special_time: monthly
+        job: "wget -qO /var/lib/unbound/root.hints https://www.internic.net/domain/named.root && systemctl restart unbound"
+        user: root
+
+    - name: Ensure /var/lib/unbound directory has correct permissions
+      file:
+        path: /var/lib/unbound
+        owner: unbound
+        group: unbound
+        state: directory
+        mode: '0755'
+
+    - name: Initialize DNSSEC root key for Unbound
+      command: unbound-anchor -a /var/lib/unbound/root.key
+      failed_when: false
+      changed_when: false
+
+    - name: Ensure root.key has correct ownership
+      file:
+        path: /var/lib/unbound/root.key
+        owner: unbound
+        group: unbound
+        mode: '0644'
+
+    - name: Check Unbound configuration
+      command: unbound-checkconf
+      register: unbound_check_result
+
+    - name: Ensure Unbound service is enabled and started
+      systemd:
+        name: unbound
+        enabled: yes
+        state: started
+
+    # ==========================================
+    # Pi-hole Setup
+    # ==========================================
+    - name: Ensure /etc/pihole directory exists
+      file:
+        path: /etc/pihole
+        state: directory
+        mode: '0755'
+
+    - name: Create Pi-hole setupVars.conf for unattended installation
+      copy:
+        dest: /etc/pihole/setupVars.conf
+        content: |
+          PIHOLE_INTERFACE={{ pihole_interface }}
+          PIHOLE_DNS_1=127.0.0.1#{{ unbound_port }}
+          PIHOLE_DNS_2=
+          IPV4_ADDRESS={{ pihole_ip_address_cidr }}
+          IPV6_ADDRESS=
+          QUERY_LOGGING=true
+          INSTALL_WEB_SERVER=true
+          INSTALL_WEB_INTERFACE=true
+          LIGHTTPD_ENABLED=true
+          CACHE_SIZE=10000
+          DNS_FQDN_REQUIRED=true
+          DNS_BOGUS_PRIV=true
+          DNSSEC=false
+          REV_SERVER=false
+          DNSMASQ_LISTENING=all
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Check if Pi-hole is already installed
+      stat:
+        path: /usr/local/bin/pihole
+      register: pihole_installed
+
+    - name: Download Pi-hole installer
+      get_url:
+        url: https://install.pi-hole.net
+        dest: /tmp/pihole-install.sh
+        mode: '0755'
+      when: not pihole_installed.stat.exists
+
+    - name: Run Pi-hole unattended installation
+      command: /tmp/pihole-install.sh --unattended
+      when: not pihole_installed.stat.exists
+
+    - name: Set Pi-hole web admin password
+      command: /usr/local/bin/pihole -a -p "{{ pihole_webpassword }}"
+      changed_when: false
+
+    - name: Reboot the remote machine
+      reboot:
+        msg: "Reboot initiated by Ansible after Pi-hole and Unbound installation"
+        reboot_timeout: 600
+
+  handlers:
+    - name: Restart Unbound
+      systemd:
+        name: unbound
+        state: restarted
